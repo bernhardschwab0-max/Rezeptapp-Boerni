@@ -163,6 +163,18 @@
   .vs-knopf { display: block; margin: 6px 0 0 auto; font-size: 14px; font-weight: 750; color: #fff; background: var(--accent); border-radius: 9px; padding: 7px 10px; white-space: nowrap; }
   .vs-knopf:active { filter: brightness(.92); }
   .vs-zeile .pill { margin-top: 6px; }
+  .abzug-karte { border: 2px solid var(--wheat); background: #FFFCF4; margin-top: 14px; }
+
+  /* Rezepte, die zusammengehören (Kletzenbrot + Früchtemischung) */
+  .dazu-box { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; }
+  .dazu-titel { font-size: 13px; color: var(--muted); font-weight: 650; margin-bottom: 4px; }
+  .dazu-zeile { display: flex; align-items: center; gap: 10px; padding: 6px 0; font-size: 16px; }
+  .dazu-zeile span { flex: 1; min-width: 0; }
+  .dazu-zeile b { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .dazu-zeile .x-knopf { width: 34px; height: 34px; font-size: 20px; }
+  .dazu-knopf { display: block; font-size: 15px; font-weight: 700; color: var(--accent); padding: 8px 0; text-align: left; }
+  .dazu-wahl { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .dazu-wahl select { flex: 1; min-width: 0; font-size: 16px; padding: 10px; border: 2px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); }
 
   /* Temperaturen / Schüttwasser */
   .temp-karte { margin: 4px 0 14px; padding: 12px 14px; }
@@ -284,6 +296,7 @@
       </div>
       <div class="stueck-zeile" id="auswahl-stueck" hidden>à <label class="g-feld"><input id="auswahl-g" type="text" inputmode="decimal" enterkeyhint="done" autocomplete="off" aria-label="Gramm pro Stück"><span>g</span></label> pro Stück</div>
       <div class="hinweis" id="auswahl-faktor"></div>
+      <div id="auswahl-dazu"></div>
       <details>
         <summary id="auswahl-zutaten-titel">Zutaten ansehen</summary>
         <div id="auswahl-zutaten"></div>
@@ -315,6 +328,7 @@
     </details>
     <button id="arbeit-neu" class="btn-zweit btn-breit">+ Rezept hinzufügen</button>
     <div id="arbeit-liste"></div>
+    <div id="abzug-box"></div>
     <div id="vorstufen"></div>
     <button id="erledigte-weg" class="btn-text" hidden>Erledigte entfernen</button>
   </section>
@@ -423,11 +437,11 @@
 <script src="./zugang.js"></script>
 <script>
 'use strict';
-const APP_VERSION = '1.6 · 30.11.2026';
+const APP_VERSION = '1.7 · 06.12.2026';
 
 // Eigene Schlüssel im Gerätespeicher – die Lager-/Bestell-App liegen auf derselben Adresse,
 // darum alles mit "rezeptapp_" davor und NIE localStorage.clear().
-const K = { config: 'rezeptapp_config', grund: 'rezeptapp_grundstand', arbeit: 'rezeptapp_arbeit', mengen: 'rezeptapp_mengen', temp: 'rezeptapp_temperaturen', teig: 'rezeptapp_teig' };
+const K = { config: 'rezeptapp_config', grund: 'rezeptapp_grundstand', arbeit: 'rezeptapp_arbeit', mengen: 'rezeptapp_mengen', temp: 'rezeptapp_temperaturen', teig: 'rezeptapp_teig', abzugAb: 'rezeptapp_abzug_ab', dazu: 'rezeptapp_dazu' };
 
 const KATEGORIEN = [
   ['Vorstufen', '🥣'], ['Brot', '🍞'], ['Ciabatter', '🥖'], ['Gebäck', '🥯'], ['Süßes Gebäck', '🥐'], ['Kuchen', '🍰'], ['Cremen', '🍮'],
@@ -707,7 +721,10 @@ let letzterTag = heuteISO();
 function aufraeumen() {
   const heute = heuteISO();
   const vorher = arbeit.length;
-  arbeit = arbeit.filter((e) => !(e.status === 'fertig' && e.datum < heute));
+  // Fertige Rezepte, die noch nicht vom Lager abgezogen sind (z. B. kein Internet), bleiben bis zu 7 Tage stehen
+  const woche = new Date(Date.now() - 7 * 864e5);
+  const grenze = `${woche.getFullYear()}-${String(woche.getMonth() + 1).padStart(2, '0')}-${String(woche.getDate()).padStart(2, '0')}`;
+  arbeit = arbeit.filter((e) => !(e.status === 'fertig' && e.datum < heute && (!abzugOffen(e) || e.datum < grenze)));
   if (arbeit.length !== vorher) speichereArbeit();
   letzterTag = heute;
 }
@@ -1044,12 +1061,70 @@ function aktualisiereFaktor() {
   $('#auswahl-zutaten').innerHTML = zutatenTabelleHTML(r, ok ? faktorFuer(r, m.kg) : 1);
   $('#bestaetigen').disabled = !ok;
   $('#auswahl-faktor').textContent = mengenHinweis(r, m);
+  renderDazu(r, ok ? m : null);
+}
+
+// ---------- Rezepte, die zusammengehören (z. B. Kletzenbrot + Früchtemischung Kletzenbrot) ----------
+// Wird ein Rezept eingetragen, kommen die dazugehörigen mit – im gleichen Verhältnis (gleich viele Grundrezepte;
+// 1 Grundrezept Kletzenbrot ↔ 1 Grundrezept Früchtemischung). Jedes wird für sich abgewogen und vom Lager abgezogen.
+// Das Gerät merkt sich, was zusammengehört.
+let dazuMerker = lade(K.dazu, {});
+if (!dazuMerker || typeof dazuMerker !== 'object') dazuMerker = {};
+let dazuWahl = false;
+const dazuVon = (r) => (dazuMerker[r.id] || []).map((id) => rezeptById(id)).filter((x) => x && x.id !== r.id);
+function dazuSetzen(r, ids) {
+  if (ids.length) dazuMerker[r.id] = ids;
+  else delete dazuMerker[r.id];
+  speichere(K.dazu, dazuMerker);
+}
+// Vorschlag: Rezepte, deren Name den Namen enthält (Kletzenbrot → „Früchtemischung Kletzenbrot“)
+function dazuVorschlaege(r) {
+  const n = r.name.trim().toLowerCase();
+  const schon = new Set(dazuVon(r).map((x) => x.id));
+  return n.length < 4 ? [] : grund.rezepte.filter((x) => x.id !== r.id && !x.vorstufe && !schon.has(x.id) && x.name.toLowerCase().includes(n));
+}
+function renderDazu(r, m) {
+  const box = $('#auswahl-dazu');
+  if (!r || r.vorstufe) { box.innerHTML = ''; box.className = ''; return; }
+  const f = m ? faktorFuer(r, m.kg) : 0;
+  const liste = dazuVon(r);
+  let h = '';
+  if (liste.length) {
+    h += '<div class="dazu-titel">Gehört dazu – kommt mit in die Arbeitsübersicht:</div>';
+    h += liste.map((d) => `<div class="dazu-zeile"><span>+ ${esc(d.name)}</span><b>${f ? fmtKg((f * gesamtG(d)) / 1000) + ' kg' : ''}</b>` +
+      `<button class="x-knopf" data-aktion="dazu-weg" data-id="${esc(d.id)}" aria-label="${esc(d.name)} nicht mehr dazunehmen">×</button></div>`).join('');
+  }
+  if (dazuWahl) {
+    const vorschlag = dazuVorschlaege(r);
+    const schon = new Set([r.id, ...liste.map((x) => x.id), ...vorschlag.map((x) => x.id)]);
+    const rest = grund.rezepte.filter((x) => !schon.has(x.id) && !x.vorstufe).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+    const opt = (x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`;
+    h += `<div class="dazu-wahl"><select id="dazu-select" aria-label="Rezept, das dazugehört"><option value="">– welches Rezept gehört dazu? –</option>` +
+      (vorschlag.length ? `<optgroup label="Passt dazu">${vorschlag.map(opt).join('')}</optgroup><optgroup label="Alle Rezepte">${rest.map(opt).join('')}</optgroup>` : rest.map(opt).join('')) +
+      `</select><button class="x-knopf" data-aktion="dazu-abbrechen" aria-label="Abbrechen">×</button></div>`;
+  } else {
+    if (!liste.length) h += dazuVorschlaege(r).slice(0, 2).map((d) => `<button class="dazu-knopf" data-aktion="dazu-ja" data-id="${esc(d.id)}">+ ${esc(d.name)} dazunehmen</button>`).join('');
+    h += `<button class="dazu-knopf" data-aktion="dazu-neu">+ ${liste.length || dazuVorschlaege(r).length ? 'anderes ' : ''}Rezept dazunehmen${liste.length || dazuVorschlaege(r).length ? '' : ' (z. B. Früchtemischung)'}</button>`;
+  }
+  box.className = 'dazu-box';
+  box.innerHTML = h;
+}
+function dazuAktion(a, id) {
+  const r = rezeptById(auswahlId);
+  if (!r) return;
+  const ids = dazuVon(r).map((x) => x.id);
+  if (a === 'dazu-neu') dazuWahl = true;
+  else if (a === 'dazu-abbrechen') dazuWahl = false;
+  else if (a === 'dazu-ja' && id && !ids.includes(id)) dazuSetzen(r, [...ids, id]);
+  else if (a === 'dazu-weg') dazuSetzen(r, ids.filter((x) => x !== id));
+  aktualisiereFaktor();
 }
 
 function waehle(id) {
   const r = rezeptById(id);
   if (!r) return;
   auswahlId = id;
+  dazuWahl = false;
   $('#suche').value = r.name;
   $('#suche-x').hidden = false;
   const mk = gemerkt(r);
@@ -1085,13 +1160,22 @@ function bestaetigen() {
   const m = auswahlMenge.lies();
   if (!r || !m.ok || gesamtG(r) <= 0) return;
   const e = eintragen(r, m);
+  // Dazugehörige Rezepte (z. B. Früchtemischung) im gleichen Verhältnis mit eintragen
+  const f = faktorFuer(r, m.kg);
+  const dazu = r.vorstufe ? [] : dazuVon(r).filter((d) => gesamtG(d) > 0);
+  dazu.forEach((d) => {
+    const x = eintragen(d, { modus: 'kg', kg: Math.round(f * gesamtG(d)) / 1000 });
+    x.zu = e.id;
+    x.zuName = `${r.name} ${mengeKurz(e)}`;
+  });
+  if (dazu.length) speichereArbeit();
   if (!r.vorstufe) merkeMenge(r, m);
   auswahlMenge.menge.blur();
   auswahlMenge.gIn.blur();
   auswahlAufheben(false);
   renderBadge();
   zeigeTab('arbeit');
-  zeigeToast(`${r.name} · ${mengeKurz(e)} ist in der Arbeitsübersicht`);
+  zeigeToast(`${r.name} · ${mengeKurz(e)}${dazu.map((d) => ` + ${d.name}`).join('')} ${dazu.length ? 'sind' : 'ist'} in der Arbeitsübersicht`);
 }
 
 // ---------- Arbeitsübersicht ----------
@@ -1100,13 +1184,14 @@ function auftragHTML(e, heute) {
   const n = r ? r.zutaten.length : 0;
   const nSchritte = r ? schritteVon(e, r).length : 0;
   let status = '<span class="pfeil">›</span>';
-  if (e.status === 'fertig') status = `<span class="pill fertig">✓ ${e.fertigUm ? fmtUhr(e.fertigUm) : 'fertig'}</span>`;
+  if (e.status === 'fertig') status = `<span class="pill fertig">✓ ${e.fertigUm ? fmtUhr(e.fertigUm) : 'fertig'}${lagerMarke(e)}</span>`;
   else if (r && e.status === 'laeuft') status = `<span class="pill laeuft">Zutat ${Math.min(e.schritt, nSchritte - 1) + 1}/${nSchritte}</span>`;
   const alt = e.datum !== heute ? `<span class="pill alt">von ${esc(fmtTagKurz(e.datum))}</span>` : '';
   let meta = '<span class="warn-text">Rezept fehlt im Grundstand</span>';
   if (r) {
     const teile = [];
     if (r.vorstufe) teile.push('Vorstufe');
+    if (e.zuName) teile.push(`für ${esc(e.zuName)}`);
     if (e.stueck) teile.push(`à ${nf0.format(e.gProStueck)} g = ${fmtKg(e.kg)} kg`);
     teile.push(`${n} Zutaten`);
     if (!e.stueck) teile.push(`${nf2.format(faktorFuer(r, e.kg))} × Grundrezept`);
@@ -1198,6 +1283,7 @@ function renderArbeit() {
       .concat([...fertig].sort((a, b) => (a.fertigUm || 0) - (b.fertigUm || 0)));
     liste.innerHTML = `<div class="liste" style="margin-top:14px">${sortiert.map((e) => auftragHTML(e, heute)).join('')}</div>`;
   }
+  $('#abzug-box').innerHTML = abzugKarteHTML();
   $('#vorstufen').innerHTML = vorstufenHTML();
   $('#erledigte-weg').hidden = !fertig.length;
   renderTemps(false);
@@ -1219,6 +1305,139 @@ function tempGeaendert() {
   renderArbeit();
   if (detailId) renderDetail();
   if (auswahlId) aktualisiereFaktor();
+}
+
+// ---------- Lager abziehen, sobald ein Rezept fertig abgewogen ist ----------
+// Börni (6.12.2026): die Rohstoffe zieht nur die Rezept-App ab – automatisch, aber erst wenn ein Rezept vollständig
+// abgewogen ist (letzte Zutat bestätigt). Die Bestell-App zieht nichts mehr ab.
+// Rechnung: alle Zutaten des Lager-Rezepts × (abgewogene kg ÷ Rezeptgewicht), Vorstufen (Sauerteig, Kochstück …) in
+// echte Rohstoffe aufgelöst. Gebucht wird im Speicher der Lager-App: Bestand verringern + Eintrag im Bestellverlauf
+// (in der Lager-App unter Bestellung → Bestellverlauf mit „Rückgängig“ zurückzunehmen). Vorstufen-Rezepte selbst werden
+// nicht abgezogen – sie stecken schon in den Teigen. Ohne Internet bleibt der Abzug offen und wird nachgeholt.
+// Jedes Rezept in der Arbeitsübersicht wird höchstens einmal abgezogen (auch wenn es nochmal abgewogen wird).
+const abzugAb = (() => {
+  // Erst Rezepte, die nach dem Einschalten dieser Funktion fertig wurden (nichts rückwirkend abziehen)
+  let t = Number(lade(K.abzugAb, 0)) || 0;
+  if (!t) { t = Date.now(); speichere(K.abzugAb, t); }
+  return t;
+})();
+const mussAbgezogenWerden = (e) => { const r = rezeptFuer(e); return !(r && r.vorstufe); };
+const abzugOffen = (e) => e.status === 'fertig' && !e.abgebucht && (e.fertigUm || 0) >= abzugAb && mussAbgezogenWerden(e);
+const offeneAbzuege = () => arbeit.filter(abzugOffen);
+// Marke am fertigen Eintrag: 📦 abgezogen · ⏳ noch offen · ⚠️ nicht in der Lager-App gefunden
+function lagerMarke(e) {
+  if (e.abgebucht) return String(e.abgebucht).startsWith('rezeptapp-') ? ' · 📦' : ' · ⚠️ Lager';
+  return abzugOffen(e) ? ' · ⏳' : '';
+}
+
+function abzugBerechnen(record, eintraege) {
+  const mats = new Map((record.materials || []).map((m) => [m.id, m]));
+  const recipes = record.recipes || [];
+  const bedarf = new Map();
+  const fehlt = [];
+  const rezepte = [];
+  const aufloesen = (materialId, menge, tiefe) => {
+    const m = mats.get(materialId);
+    if (m && m.vorteig && Array.isArray(m.vorteig.teile) && m.vorteig.teile.length && tiefe < 6) {
+      m.vorteig.teile.forEach((t) => aufloesen(t.materialId, menge * (Number(t.anteil) || 0), tiefe + 1));
+      return;
+    }
+    bedarf.set(materialId, (bedarf.get(materialId) || 0) + menge);
+  };
+  eintraege.forEach((e) => {
+    const lr = recipes.find((r) => String(r.id) === String(e.rezeptId)) ||
+      recipes.find((r) => String(r.name).trim().toLowerCase() === String(e.name).trim().toLowerCase());
+    if (!lr || !Array.isArray(lr.items)) { fehlt.push(e); return; }
+    const gesamt = lr.items.reduce((s, it) => s + (Number(it.menge) || 0) * einheitInG((mats.get(it.materialId) || {}).unit), 0);
+    if (!(gesamt > 0) || !(e.kg > 0)) { fehlt.push(e); return; }
+    const f = (e.kg * 1000) / gesamt;
+    lr.items.forEach((it) => aufloesen(it.materialId, (Number(it.menge) || 0) * f, 0));
+    rezepte.push(e);
+  });
+  const items = [...bedarf.entries()]
+    .map(([materialId, menge]) => ({ materialId, needed: Math.round(menge * 10) / 10, mat: mats.get(materialId) }))
+    // Leitungswasser ist kein Lagerbestand (wie bei der Einkaufsliste) – sonst wird der Bestand nur negativ
+    .filter((x) => x.mat && x.needed > 0 && !/^wasser/i.test(String(x.mat.name || '').trim()))
+    .sort((a, b) => b.needed - a.needed);
+  return { items, rezepte, fehlt };
+}
+
+let ziehtAb = false;
+let abzugNochmal = false;
+let abzugFehler = '';
+let abzugOhneNetz = false;
+async function abzugNachholen(vonHand) {
+  if (ziehtAb) { abzugNochmal = true; return; }
+  const eintraege = offeneAbzuege();
+  if (!eintraege.length) return;
+  ziehtAb = true;
+  if (tab === 'arbeit') renderArbeit();
+  try {
+    // Frisch holen und gleich zurückschreiben – so geht nichts verloren, was inzwischen am Lager geändert wurde
+    const record = await ladeLagerDaten();
+    const p = abzugBerechnen(record, eintraege);
+    const nameVon = (e) => `${rezeptFuer(e) ? rezeptFuer(e).name : e.name} ${mengeKurz(e)}`;
+    if (p.items.length) {
+      const ab = new Map(p.items.map((i) => [i.materialId, i.needed]));
+      const datum = new Date().toLocaleDateString('de-AT', { day: '2-digit', month: '2-digit', year: 'numeric' });
+      let namen = p.rezepte.map(nameVon).join(', ');
+      if (namen.length > 90) namen = namen.slice(0, 88) + ' …';
+      const verlauf = { id: 'rezeptapp-' + neueId(), appliedAt: new Date().toISOString(), label: `Abgewogen ${datum} (Rezept-App): ${namen}`, items: p.items.map((i) => ({ materialId: i.materialId, needed: i.needed })) };
+      const neu = {
+        ...record,
+        materials: (record.materials || []).map((m) => (ab.has(m.id) ? { ...m, stock: Math.round(((Number(m.stock) || 0) - ab.get(m.id)) * 1000) / 1000 } : m)),
+        orderHistory: [verlauf, ...(record.orderHistory || [])].slice(0, 50),
+        _stand: { zeit: new Date().toISOString(), geraet: 'rezept', art: 'Rezept-App' },
+      };
+      let res;
+      try {
+        res = await fetch(`https://api.jsonbin.io/v3/b/${encodeURIComponent(lagerBin())}`, {
+          method: 'PUT',
+          headers: { ...Zugang.kopf(true), ...(Zugang.istChef() ? {} : { 'X-Bin-Versioning': 'true' }) },
+          body: JSON.stringify(neu),
+        });
+      } catch (x) {
+        throw new Error('Keine Internetverbindung.');
+      }
+      if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? 'Keine Berechtigung für die Lager-App' : `Der Online-Speicher meldet Fehler ${res.status}`);
+      const jetzt = Date.now();
+      p.rezepte.forEach((e) => { e.abgebucht = verlauf.id; e.abgebuchtUm = jetzt; });
+      Zugang.log(`Vom Lager abgezogen: ${namen} (${p.items.length} Rohstoffe)`);
+      zeigeToast(`📦 Vom Lager abgezogen: ${namen}`);
+    } else {
+      p.rezepte.forEach((e) => { e.abgebucht = 'leer'; });
+    }
+    if (p.fehlt.length) {
+      // Rezept gibt es in der Lager-App nicht (mehr) – nicht immer wieder versuchen
+      p.fehlt.forEach((e) => { e.abgebucht = 'fehlt'; });
+      Zugang.log(`Nicht vom Lager abgezogen (Rezept nicht in der Lager-App): ${p.fehlt.map(nameVon).join(', ')}`);
+      zeigeToast(`⚠️ Nicht in der Lager-App gefunden – nicht abgezogen: ${p.fehlt.map((e) => e.name).join(', ')}`);
+    }
+    speichereArbeit();
+    abzugFehler = '';
+    abzugOhneNetz = false;
+  } catch (err) {
+    abzugFehler = err.message;
+    abzugOhneNetz = /Internet/.test(err.message);
+    if (vonHand) zeigeToast('Vom Lager abziehen hat nicht geklappt: ' + err.message);
+  } finally {
+    ziehtAb = false;
+    renderArbeit();
+    if (abzugNochmal) { abzugNochmal = false; abzugNachholen(); }
+  }
+}
+
+function abzugKarteHTML() {
+  const offen = offeneAbzuege();
+  if (!offen.length) return '';
+  const namen = offen.map((e) => `${esc(rezeptFuer(e) ? rezeptFuer(e).name : e.name)} (${esc(mengeKurz(e))})`).join(', ');
+  if (ziehtAb) return `<div class="status-zeile info">📦 Wird vom Lager abgezogen: ${namen} …</div>`;
+  return `<div class="karte abzug-karte">
+    <div class="karte-titel">📦 Noch nicht vom Lager abgezogen</div>
+    <p>${namen}</p>
+    ${abzugFehler ? `<p class="hinweis">${esc(abzugFehler)} Wird automatisch nachgeholt.</p>` : ''}
+    <button class="btn-zweit btn-breit" data-aktion="abzug" style="margin-top:12px">Jetzt vom Lager abziehen</button>
+  </div>`;
 }
 
 // ---------- Rezept aus der Arbeitsübersicht (mit Starten) ----------
@@ -1422,6 +1641,8 @@ function weiter() {
     Zugang.log(`${r.name} · ${mengeLang(e)}: fertig abgewogen (${schritteVon(e, r).length} Schritte${lauf.beginn ? `, ${Math.max(1, Math.round((Date.now() - lauf.beginn) / 60000))} Min.` : ''})`);
     renderSchritt('rein');
     renderArbeit();
+    // Erst jetzt – Rezept vollständig abgewogen – die Rohstoffe vom Lager abziehen
+    abzugNachholen();
   }
   if (navigator.vibrate) { try { navigator.vibrate(25); } catch (x) {} }
 }
@@ -1557,6 +1778,13 @@ async function start() {
     if (ev.key === 'Enter') { ev.preventDefault(); if (!$('#bestaetigen').disabled) bestaetigen(); }
   }));
   $('#bestaetigen').addEventListener('click', bestaetigen);
+  $('#auswahl-dazu').addEventListener('change', (ev) => {
+    if (ev.target.id !== 'dazu-select') return;
+    const id = ev.target.value;
+    dazuWahl = false;
+    if (id) dazuAktion('dazu-ja', id);
+    else aktualisiereFaktor();
+  });
 
   document.addEventListener('click', (ev) => {
     const rez = ev.target.closest('[data-rezept]');
@@ -1569,6 +1797,8 @@ async function start() {
     if (a === 'einspielen') einspielen();
     else if (a === 'zur-arbeit') { schliesseAlle(); zeigeTab('arbeit'); }
     else if (a === 'abmelden') Zugang.abmelden();
+    else if (a === 'abzug') abzugNachholen(true);
+    else if (a.startsWith('dazu-')) dazuAktion(a, akt.dataset.id);
     else if (a === 'apps') Zugang.appWahl({ zurueck: true });
     else if (a === 'vorstufe-dazu') vorstufeDazu(akt.dataset.vs, parseFloat(akt.dataset.kg));
     else if (a === 'temperaturen') {
@@ -1580,7 +1810,8 @@ async function start() {
 
   $('#arbeit-neu').addEventListener('click', () => { zeigeTab('uebersicht'); auswahlAufheben(true); });
   $('#erledigte-weg').addEventListener('click', () => {
-    arbeit = arbeit.filter((e) => e.status !== 'fertig');
+    // was noch vom Lager abgezogen werden muss, bleibt stehen
+    arbeit = arbeit.filter((e) => e.status !== 'fertig' || abzugOffen(e));
     speichereArbeit();
     renderArbeit();
   });
@@ -1645,13 +1876,18 @@ async function start() {
     if (document.visibilityState !== 'visible') return;
     if (lauf) wachHalten(true);
     if (heuteISO() !== letzterTag) { aufraeumen(); renderArbeit(); }
+    abzugNachholen();
   });
+  // Offene Lager-Abzüge nachholen, sobald wieder Internet da ist
+  window.addEventListener('online', () => abzugNachholen());
+  setInterval(() => { if (abzugOhneNetz && offeneAbzuege().length) abzugNachholen(); }, 3 * 60000);
 
   renderTemps(true);
   renderAlles();
   zeigeTab('uebersicht');
   // Rezepte von selbst holen: neues Gerät, alter Grundstand oder älter als ein Tag (1 Zugriff)
   if (!hatRezepte() || grund.version !== GRUNDSTAND_VERSION || Date.now() - (grund.eingespielt || 0) > 864e5) einspielen(true);
+  abzugNachholen();
   window.__appGestartet = true;
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
